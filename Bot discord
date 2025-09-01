@@ -1,0 +1,408 @@
+""" Discord AutoMod Bot — Import/Export badwords via TXT attachment (Mobile-friendly)
+
+✅ Features
+
+Slash commands to import .txt badword lists from a file you upload in chat
+
+Export/clear/list counts; toggle on/off; optional log channel
+
+Message filter deletes offending messages (requires Manage Messages permission)
+
+Basic bypass resistance via text normalization
+
+
+🧩 Requirements
+
+Python 3.10+
+
+pip install -U discord.py (v2.x)
+
+
+🔧 Setup (5 steps)
+
+1. Create a bot at https://discord.com/developers/applications
+
+Add a Bot user → Reset & copy the TOKEN
+
+Privileged Gateway Intents: enable MESSAGE CONTENT INTENT
+
+
+
+2. Invite the bot to your server with permissions: Manage Messages, Read Messages, Send Messages, Attach Files
+
+
+3. Save this file as bot.py
+
+
+4. In terminal: pip install -U discord.py
+
+
+5. Run: TOKEN=YOUR_TOKEN python bot.py  (or paste token into .env and load it)
+
+
+
+📱 Mobile tip: On Android, you can host with Replit/Railway/Render; or Termux (Python) for testing.
+
+TXT format example (one term per line): badword1 badword two คำหยาบไทย
+
+"""
+
+from __future__ import annotations
+import os
+import io
+import json
+from pathlib import Path
+from typing import List, Set
+import discord  # Make sure discord.py is installed: pip install -U discord.py
+from discord.ext import commands
+from discord import app_commands
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.DEBUG,
+                    format='%(asctime)s - %(levelname)s - %(message)s')
+
+DATA_DIR = Path("data")
+BADWORDS_PATH = DATA_DIR / "badwords.txt"
+CONFIG_PATH = DATA_DIR / "config.json"
+
+DEFAULT_CONFIG = {"automod_enabled": True, "log_channel_id": None}
+
+# -------------- Utilities --------------
+
+
+def ensure_storage() -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    if not BADWORDS_PATH.exists():
+        BADWORDS_PATH.write_text("", encoding="utf-8")
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG,
+                                          ensure_ascii=False,
+                                          indent=2),
+                               encoding="utf-8")
+
+
+def load_badwords() -> List[str]:
+    ensure_storage()
+    text = BADWORDS_PATH.read_text(encoding="utf-8")
+    # keep order stable, dedupe
+    seen = set()
+    words: List[str] = []
+    for line in text.splitlines():
+        w = line.strip().lower()
+        if not w:
+            continue
+        if w not in seen:
+            seen.add(w)
+            words.append(w)
+    return words
+
+
+def save_badwords(words: List[str]) -> None:
+    ensure_storage()
+    # keep one per line, utf-8
+    BADWORDS_PATH.write_text("\n".join(words), encoding="utf-8")
+
+
+def load_config() -> dict:
+    ensure_storage()
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return DEFAULT_CONFIG.copy()
+
+
+def save_config(cfg: dict) -> None:
+    ensure_storage()
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+
+
+def normalize_text(s: str) -> str:
+    """Lowercase + strip non-letters to catch basic bypass like b.a.d, b a d.
+    Works for Latin/Thai letters since str.isalpha() is Unicode-aware.
+    """
+    s = s.lower()
+    return "".join(ch for ch in s if ch.isalpha())
+
+
+# -------------- Bot --------------
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.guilds = True
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+# In-memory caches
+badwords: List[str] = []
+cfg: dict = {}
+
+
+@bot.event
+async def on_ready():
+    global badwords, cfg
+    badwords = load_badwords()
+    cfg = load_config()
+    try:
+        synced = await bot.tree.sync()
+        print(f"Synced {len(synced)} app commands.")
+    except Exception as e:
+        print("Slash sync failed:", e)
+    if bot.user:
+        print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+
+# -------------- Moderation core --------------
+
+
+async def log_violation(guild: discord.Guild, content: str,
+                        author: discord.Member, channel: discord.TextChannel,
+                        matched: str):
+    """Send a log message to log_channel if configured."""
+    if not cfg.get("log_channel_id"):
+        return
+    log_ch = guild.get_channel(
+        cfg["log_channel_id"]) or await bot.fetch_channel(
+            cfg["log_channel_id"])  # may raise
+    if isinstance(log_ch, discord.TextChannel):
+        embed = discord.Embed(title="AutoMod Violation", color=0xFF5555)
+        embed.add_field(name="User",
+                        value=f"{author} ({author.id})",
+                        inline=False)
+        embed.add_field(name="Channel",
+                        value=f"{channel.mention}",
+                        inline=False)
+        embed.add_field(name="Matched", value=matched, inline=False)
+        preview = (content[:400] + "…") if len(content) > 400 else content
+        embed.add_field(name="Message",
+                        value=preview or "(empty)",
+                        inline=False)
+        await log_ch.send(embed=embed)
+
+
+def find_match(content: str) -> str | None:
+    """Return the first badword that appears in content (raw/normalized), else None."""
+    if not badwords:
+        return None
+    low = content.lower()
+    cleaned = normalize_text(content)
+    for w in badwords:
+        if w in low or (w.isalpha() and w in cleaned):
+            return w
+    return None
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    # Let command processing happen too
+    await bot.process_commands(message)
+
+    if not message.guild:
+        return
+    if message.author.bot:
+        return
+
+    if not cfg.get("automod_enabled", True):
+        return
+
+    # Needs Manage Messages perm to delete
+    perms = message.channel.permissions_for(message.guild.me)
+    if not perms.manage_messages:
+        return
+
+    matched = find_match(message.content)
+    if matched:
+        try:
+            await message.delete()
+        except discord.Forbidden:
+            return
+        except discord.HTTPException:
+            pass
+        if isinstance(message.channel, discord.TextChannel):
+            member = message.guild.get_member(message.author.id)
+            if member:
+                await log_violation(message.guild, message.content, member,
+                                    message.channel, matched)
+        try:
+            await message.channel.send(
+                f"🚫 คำต้องห้ามถูกตรวจพบ ({matched}) โดย {message.author.mention}",
+                delete_after=6)
+        except discord.HTTPException:
+            pass
+
+
+# -------------- Slash Commands --------------
+
+
+@app_commands.default_permissions(manage_messages=True)
+class AutoModGroup(app_commands.Group):
+
+    def __init__(self):  # Corrected: use __init__ for class initialization
+        super().__init__(name="automod", description="คำสั่งจัดการ AutoMod")
+
+    @app_commands.command(name="toggle", description="เปิด/ปิด ระบบ AutoMod")
+    @app_commands.describe(enabled="เลือก ON/OFF")
+    async def toggle(self, interaction: discord.Interaction, enabled: bool):
+        cfg["automod_enabled"] = enabled
+        save_config(cfg)
+        await interaction.response.send_message(
+            f"✅ AutoMod: {'ON' if enabled else 'OFF'}")
+
+    @app_commands.command(
+        name="set_log_channel",
+        description="ตั้งช่องสำหรับบันทึก Log (ใช้ในช่องที่ต้องการ)")
+    async def set_log_channel(self, interaction: discord.Interaction):
+        if not interaction.channel or not isinstance(interaction.channel,
+                                                     discord.TextChannel):
+            await interaction.response.send_message(
+                "ใช้คำสั่งนี้ในห้องแชทข้อความเท่านั้น", ephemeral=True)
+            return
+        cfg["log_channel_id"] = interaction.channel.id
+        save_config(cfg)
+        await interaction.response.send_message(
+            f"📝 ตั้ง log channel เป็น {interaction.channel.mention}")
+
+    @app_commands.command(name="count", description="ดูจำนวนคำต้องห้ามทั้งหมด")
+    async def count(self, interaction: discord.Interaction):
+        await interaction.response.send_message(
+            f"📦 มีคำต้องห้ามทั้งหมด {len(badwords):,} คำ")
+
+    @app_commands.command(name="export",
+                          description="ส่งออกคำต้องห้ามเป็นไฟล์ .txt")
+    async def export(self, interaction: discord.Interaction):
+        ensure_storage()
+        # Stream as file
+        data = "\n".join(badwords).encode("utf-8")
+        fp = io.BytesIO(data)
+        fp.seek(0)
+        file = discord.File(fp, filename="badwords.txt")
+        await interaction.response.send_message(
+            "นี่คือรายการคำต้องห้ามปัจจุบัน:", file=file)
+
+    @app_commands.command(name="clear", description="ลบคำต้องห้ามทั้งหมด")
+    async def clear(self, interaction: discord.Interaction):
+        global badwords
+        badwords = []
+        save_badwords(badwords)
+        await interaction.response.send_message("🗑️ ลบคำต้องห้ามทั้งหมดแล้ว")
+
+    @app_commands.command(
+        name="import_txt",
+        description="อัปโหลดไฟล์ .txt เพื่อเพิ่มคำต้องห้าม (หนึ่งคำต่อบรรทัด)")
+    @app_commands.describe(file="แนบไฟล์ .txt จากมือถือของคุณ")
+    async def import_txt(self, interaction: discord.Interaction,
+                         file: discord.Attachment):
+        if not file.filename.lower().endswith(".txt"):
+            await interaction.response.send_message(
+                "โปรดอัปโหลดไฟล์ .txt เท่านั้น", ephemeral=True)
+            return
+        if file.size > 2 * 1024 * 1024:  # 2 MB guard
+            await interaction.response.send_message(
+                "ไฟล์ใหญ่เกินไป (จำกัด ~2MB)", ephemeral=True)
+            return
+        try:
+            raw = await file.read()
+            text = raw.decode("utf-8", errors="ignore")
+        except Exception:
+            await interaction.response.send_message(
+                "อ่านไฟล์ไม่สำเร็จ โปรดลองใหม่", ephemeral=True)
+            return
+
+        # Parse lines → normalize & dedupe
+        global badwords
+        before = set(badwords)
+        added_set: Set[str] = set()
+        for line in text.splitlines():
+            w = line.strip().lower()
+            if not w:
+                continue
+            if w not in before and w not in added_set:
+                added_set.add(w)
+        if not added_set:
+            await interaction.response.send_message("ไม่พบคำใหม่ที่จะเพิ่ม",
+                                                    ephemeral=True)
+            return
+        badwords.extend(sorted(added_set))
+        save_badwords(badwords)
+        await interaction.response.send_message(
+            f"✅ เพิ่มคำต้องห้ามใหม่ {len(added_set):,} คำ • รวมทั้งหมด {len(badwords):,} คำ"
+        )
+
+
+# Register the group
+bot.tree.add_command(AutoModGroup())
+
+# -------------- Prefix Aliases (optional) --------------
+
+
+@commands.has_permissions(manage_messages=True)
+@bot.command(name="import")
+async def import_cmd(ctx: commands.Context):
+    """Alias: !import — attach a .txt in the same message or the message you're replying to."""
+    attach = None
+    if ctx.message.attachments:
+        attach = ctx.message.attachments[0]
+    elif ctx.message.reference and ctx.message.reference.resolved:
+        ref = ctx.message.reference.resolved
+        if isinstance(ref, discord.Message) and ref.attachments:
+            attach = ref.attachments[0]
+    if not attach:
+        await ctx.reply(
+            "โปรดแนบไฟล์ .txt มาด้วย หรือ reply ไปยังข้อความที่มีไฟล์ .txt")
+        return
+
+    # interaction = type("Dummy", (), {"response": type("Resp", (), {"send_message": ctx.reply})})
+    group = next(
+        (c for c in bot.tree.get_commands() if isinstance(c, AutoModGroup)),
+        None)
+    if group:
+        # reuse logic by calling the slash handler function directly
+        try:
+            # Instead of mocking, directly call the import logic
+            if not attach.filename.lower().endswith(".txt"):
+                await ctx.reply("โปรดอัปโหลดไฟล์ .txt เท่านั้น")
+                return
+            if attach.size > 2 * 1024 * 1024:  # 2 MB guard
+                await ctx.reply("ไฟล์ใหญ่เกินไป (จำกัด ~2MB)")
+                return
+            try:
+                raw = await attach.read()
+                text = raw.decode("utf-8", errors="ignore")
+            except Exception:
+                await ctx.reply("อ่านไฟล์ไม่สำเร็จ โปรดลองใหม่")
+                return
+
+            # Parse lines → normalize & dedupe
+            global badwords
+            before = set(badwords)
+            added_set: Set[str] = set()
+            for line in text.splitlines():
+                w = line.strip().lower()
+                if not w:
+                    continue
+                if w not in before and w not in added_set:
+                    added_set.add(w)
+            if not added_set:
+                await ctx.reply("ไม่พบคำใหม่ที่จะเพิ่ม")
+                return
+            badwords.extend(sorted(added_set))
+            save_badwords(badwords)
+            await ctx.reply(
+                f"✅ เพิ่มคำต้องห้ามใหม่ {len(added_set):,} คำ • รวมทั้งหมด {len(badwords):,} คำ"
+            )
+        except Exception as e:
+            print(f"Error during import_txt callback: {e}")
+            await ctx.reply(f"An error occurred during the import process: {e}"
+                            )
+
+
+# -------------- Run --------------
+
+
+def main():
+    token = os.getenv("TOKEN") or input("Bot TOKEN: ")
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    ensure_storage()
